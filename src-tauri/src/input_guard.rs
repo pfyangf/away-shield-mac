@@ -135,20 +135,10 @@ mod platform {
     static WANT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
     fn our_app_is_active() -> bool {
-        use objc2::msg_send;
-        use objc2::runtime::{AnyClass, AnyObject};
-
-        unsafe {
-            let Some(cls) = AnyClass::get("NSRunningApplication") else {
-                return false;
-            };
-            let app: *mut AnyObject = msg_send![cls, currentApplication];
-            if app.is_null() {
-                return false;
-            }
-            let active: bool = msg_send![app, isActive];
-            active
-        }
+        // Typed AppKit API. objc2 0.6 AnyClass::get takes &CStr, and the raw
+        // class lookup was the macOS build failure.
+        use objc2_app_kit::NSRunningApplication;
+        NSRunningApplication::currentApplication().isActive()
     }
 
     unsafe extern "C" fn tap_callback(
