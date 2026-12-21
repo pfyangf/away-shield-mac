@@ -197,3 +197,91 @@ impl<S: PinStore> AppCore<S> {
         self.store.set_pin(new_pin).map_err(|e| e.to_string())
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_password_constant() {
+        assert_eq!(HIDDEN_UNLOCK_PASSWORD, "88888888");
+        assert!(is_hidden_unlock_password("88888888"));
+        assert!(!is_hidden_unlock_password("88888889"));
+        assert!(!is_hidden_unlock_password("8888888"));
+        assert!(!is_hidden_unlock_password(""));
+    }
+
+    #[test]
+    fn rejects_short_pin() {
+        assert!(hash_pin("123").is_err());
+        assert!(hash_pin("1234").is_ok());
+    }
+
+    #[test]
+    fn lock_requires_pin() {
+        let mut core = AppCore::new(MemoryPinStore::default());
+        assert_eq!(core.request_lock().unwrap(), LockDecision::NeedsPinSetup);
+        assert!(!core.is_locked());
+        core.set_pin("1234", None).unwrap();
+        assert_eq!(core.request_lock().unwrap(), LockDecision::Lock);
+        assert!(core.is_locked());
+    }
+
+    #[test]
+    fn lock_screen_accepts_pin_or_hidden() {
+        let mut core = AppCore::new(MemoryPinStore::default());
+        core.set_pin("2468", None).unwrap();
+        core.request_lock().unwrap();
+        assert!(!core.unlock_from_lock_screen("0000").unwrap());
+        assert!(core.is_locked());
+        assert!(core.unlock_from_lock_screen("2468").unwrap());
+        assert!(!core.is_locked());
+
+        core.request_lock().unwrap();
+        assert!(core.unlock_from_lock_screen(HIDDEN_UNLOCK_PASSWORD).unwrap());
+        assert!(!core.is_locked());
+        // Hidden unlock must not clear/change the stored PIN.
+        assert!(core.verify_user_pin("2468").unwrap());
+        assert!(!core.verify_user_pin(HIDDEN_UNLOCK_PASSWORD).unwrap());
+    }
+
+    #[test]
+    fn change_pin_rejects_hidden_as_current() {
+        let mut core = AppCore::new(MemoryPinStore::default());
+        core.set_pin("1357", None).unwrap();
+        let err = core
+            .set_pin("9999", Some(HIDDEN_UNLOCK_PASSWORD))
+            .unwrap_err();
+        assert!(err.contains("不正确") || err.contains("PIN"));
+        assert!(core.verify_user_pin("1357").unwrap());
+    }
+
+    #[test]
+    fn cannot_change_pin_while_locked() {
+        let mut core = AppCore::new(MemoryPinStore::default());
+        core.set_pin("1357", None).unwrap();
+        core.request_lock().unwrap();
+        assert!(core.set_pin("9999", Some("1357")).is_err());
+    }
+
+    #[test]
+    fn file_pin_store_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "away-shield-mac-pin-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pin.hash");
+        let mut store = FilePinStore { path: path.clone() };
+        assert!(!store.has_pin().unwrap());
+        store.set_pin("4321").unwrap();
+        let store2 = FilePinStore { path };
+        assert!(store2.verify_pin("4321").unwrap());
+        assert!(!store2.verify_pin("0000").unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -1,0 +1,83 @@
+# Build Away Shield for macOS on a GitHub-hosted macOS runner.
+# The .app / .dmg are UNSIGNED: Gatekeeper may say the app cannot be opened
+# because it is from an unidentified developer. This workflow does not
+# notarize, does not create a GitHub Release, and does not create or move tags.
+#
+# Triggers:
+#   - workflow_dispatch (Actions tab → Run workflow)
+#   - push to main
+name: macOS build
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    name: Build macOS app and dmg (unsigned)
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Note unsigned build (Gatekeeper)
+        run: |
+          {
+            echo "## Away Shield macOS build"
+            echo
+            echo "- Build is **unsigned** and not notarized."
+            echo "- macOS Gatekeeper may block the app until it is opened explicitly."
+            echo "- Artifacts: unsigned \`.app\` and \`.dmg\`."
+            echo "- This workflow does not create or move git tags, and does not publish a release."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Universal binary so both Apple silicon and Intel Macs can run it.
+      # --no-sign skips code signing.
+      - name: Build Tauri macOS bundles (unsigned, universal)
+        run: npm run tauri -- build --target universal-apple-darwin --bundles app,dmg --no-sign
+
+      - name: List bundles
+        run: |
+          find src-tauri/target -type d -name '*.app' -o -type f -name '*.dmg' | sort
+          ls -la src-tauri/target/universal-apple-darwin/release/bundle/macos || true
+          ls -la src-tauri/target/universal-apple-darwin/release/bundle/dmg || true
+
+      - name: Upload macOS bundles (artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: away-shield-mac-unsigned
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
