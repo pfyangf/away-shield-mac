@@ -1,0 +1,32 @@
+[package]
+name = "away-shield-mac"
+version = "0.1.0"
+description = "macOS leave-desk lock overlay with app PIN"
+authors = ["Pengfei Yang"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "away_shield_mac_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+argon2 = { version = "0.5", features = ["std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSRunningApplication", "NSWindow", "NSResponder", "NSGraphics"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
