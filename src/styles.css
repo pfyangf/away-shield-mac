@@ -270,3 +270,15 @@ button:focus-visible,[tabindex]:focus-visible,input:focus-visible{outline:2px so
 .field.minimal-field{position:absolute}
 .slider-row .slider input[type=range]{position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);width:100%;height:22px;margin:0;opacity:0;cursor:default;background:none;appearance:none;-webkit-appearance:none}
 .slider-row .slider{cursor:default}
+
+/* software update (通用) and AI quick access */
+.btn:disabled{opacity:.4}
+.upd-actions{display:inline-flex;align-items:center;gap:8px;flex:none}
+.upd-status{color:#ffffffa6}
+.upd-status.err{color:#ff8a8a}
+.upd-bar-row{padding:0 14px 12px}
+.upd-bar{height:4px;border-radius:4px;background:#ffffff2e;overflow:hidden}
+.upd-bar i{display:block;height:100%;background:#0a84ff;border-radius:4px;transition:width .15s}
+.upd-bar.indet i{opacity:.55}
+.upd-notes{white-space:pre-wrap}
+.qa-right{display:inline-flex;align-items:center;gap:8px;flex:none}

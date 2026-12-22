@@ -500,12 +500,27 @@ async function main() {
   onPrefsChanged(() => void reload());
   void listen("settings-changed", () => void reload());
   void listen("overlays-rebuilt", () => void reload());
-  void listen<AiGroup[]>("ai-status-changed", (groups) => {
+  // Register the listener first, then pull the current snapshot once. The backend
+  // force-pushes right after creating this window, which can happen before this
+  // listener exists, and later pushes only happen when the content changes.
+  // If an event arrives while the initial fetch is still pending, that event is
+  // newer than the fetched snapshot, so the snapshot must not overwrite it.
+  let aiEventSeen = false;
+  await listen<AiGroup[]>("ai-status-changed", (groups) => {
     if (Array.isArray(groups)) {
+      aiEventSeen = true;
       state.aiGroups = groups;
       render(true);
     }
   });
+  // Only the primary overlay shows the AI card; secondary (shield-sink-*) screens skip the fetch.
+  if (!state.secondary) {
+    const groups = await call<AiGroup[] | null>("get_ai_status", undefined, null);
+    if (!aiEventSeen && Array.isArray(groups)) {
+      state.aiGroups = groups;
+      render(true);
+    }
+  }
 }
 
 void main();

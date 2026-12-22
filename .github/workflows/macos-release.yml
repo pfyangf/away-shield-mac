@@ -1,0 +1,195 @@
+# Build a universal macOS release of Away Shield and publish it to a GitHub
+# Release together with the Tauri updater files (.app.tar.gz, .sig, latest.json).
+#
+# The app itself stays UNSIGNED by Apple (no Developer ID, not notarized), so
+# Gatekeeper may block it on first launch. The updater signature is separate:
+# it is produced with the TAURI_SIGNING_PRIVATE_KEY secret and is what the
+# in-app updater verifies.
+#
+# Triggers:
+#   - push of a version tag vX.Y.Z (for example v0.1.1)
+#   - workflow_dispatch with the name of an existing vX.Y.Z tag
+# A push to main does NOT run this workflow and never creates a Release.
+#
+# The tag must match the version in src-tauri/tauri.conf.json,
+# src-tauri/Cargo.toml and package.json, otherwise the job fails.
+# Required secret: TAURI_SIGNING_PRIVATE_KEY
+# Optional secret: TAURI_SIGNING_PRIVATE_KEY_PASSWORD (may be absent if the
+# key password is empty)
+name: macOS signed updater release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to build and publish, e.g. v0.1.1"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  BUNDLE_DIR: src-tauri/target/universal-apple-darwin/release/bundle
+
+jobs:
+  release:
+    name: Build and publish universal macOS release
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag '$TAG' must look like vX.Y.Z (for example v0.1.1)."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Check tag matches app version
+        run: |
+          VERSION="$(scripts/check-release-version.sh "${{ steps.tag.outputs.tag }}" | sed -n 's/^version=//p')"
+          test -n "$VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Check updater signing secret
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY is not configured."
+            exit 1
+          fi
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # No --no-sign: in Tauri CLI 2.x that flag also skips updater signing.
+      # Without Apple credentials the .app/.dmg are not code signed, but the
+      # updater archive is still signed with TAURI_SIGNING_PRIVATE_KEY.
+      - name: Build universal macOS bundles with updater signature
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri -- build --target universal-apple-darwin --bundles app,dmg --ci
+
+      - name: Collect release assets
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          shopt -s nullglob
+          dmgs=("$BUNDLE_DIR"/dmg/*.dmg)
+          archives=("$BUNDLE_DIR"/macos/*.app.tar.gz)
+          if [ ${#dmgs[@]} -ne 1 ] || [ ${#archives[@]} -ne 1 ]; then
+            echo "::error::Expected one .dmg and one .app.tar.gz (dmg=${#dmgs[@]}, app.tar.gz=${#archives[@]})."
+            find "$BUNDLE_DIR" -maxdepth 3 | sort
+            exit 1
+          fi
+          if [ ! -s "${archives[0]}.sig" ]; then
+            echo "::error::Updater signature ${archives[0]}.sig was not produced."
+            exit 1
+          fi
+          cp "${dmgs[0]}" "${archives[0]}" "${archives[0]}.sig" release-assets/
+          ls -la release-assets
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: away-shield-mac-release-${{ steps.tag.outputs.tag }}
+          if-no-files-found: error
+          retention-days: 30
+          path: release-assets/
+
+      # Create a draft first so the updater never sees a Release without
+      # latest.json. Assets are uploaded, latest.json is generated from the
+      # asset URLs GitHub reports, then the Release is published.
+      - name: Create or reuse draft release and upload bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft > draft.txt 2>/dev/null; then
+            if [ "$(cat draft.txt)" != "true" ]; then
+              echo "::error::Release $TAG is already published. Delete it (keep the tag) before re-running, or publish a higher version."
+              exit 1
+            fi
+            echo "Reusing existing draft release $TAG"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --title "Away Shield $VERSION" \
+              --notes "Unsigned macOS build (not notarized). Includes updater archive, signature and latest.json."
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber release-assets/*
+
+      - name: Generate latest.json from published asset URLs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .assets" > assets.json
+          node scripts/make-latest-json.mjs \
+            --version "$VERSION" --tag "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --sig release-assets/*.app.tar.gz.sig \
+            --assets assets.json \
+            --out release-assets/latest.json
+          cat release-assets/latest.json
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber release-assets/latest.json
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
+      - name: Summary
+        if: always()
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          {
+            echo "## Away Shield macOS release $TAG"
+            echo
+            echo "- App code signing: **unsigned** (no Apple Developer ID, not notarized). Gatekeeper may block first launch."
+            echo "- Updater signature: produced with TAURI_SIGNING_PRIVATE_KEY."
+            echo "- Release assets: .dmg, .app.tar.gz, .app.tar.gz.sig, latest.json."
+          } >> "$GITHUB_STEP_SUMMARY"

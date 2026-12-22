@@ -98,3 +98,57 @@ export async function getSettings(): Promise<BackendSettings> {
   const s = await call<Partial<BackendSettings> | null>("get_settings", undefined, null);
   return { ...DEFAULT_BACKEND_SETTINGS, ...(s ?? {}) };
 }
+
+// ---------------------------------------------------------------- software update
+//
+// Single call site for the settings "软件更新" entry.
+//
+// Bound to the commands in src-tauri/src/updater.rs (registered in lib.rs
+// generate_handler!, updater plugin installed there):
+//   check_for_update             → null when up to date, otherwise
+//                                  { available, currentVersion, version, notes, date }
+//   download_and_install_update  → download, verify, install, then relaunch
+// There is no separate download-only or install-only command, and the backend
+// reports no download progress, so the UI offers one combined action.
+
+interface BackendUpdateInfo {
+  available?: boolean;
+  currentVersion?: string;
+  version?: string;
+  notes?: string | null;
+  date?: string | null;
+}
+
+export interface UpdateInfo {
+  /** Version offered by the update source. */
+  version: string;
+  notes?: string;
+}
+
+export type UpdateCheckResult =
+  | { status: "unavailable" }
+  | { status: "up-to-date" }
+  | { status: "available"; update: UpdateInfo };
+
+/** Whether an update backend can be reached (only inside the Tauri app). */
+export function updaterAvailable(): boolean {
+  return inTauri();
+}
+
+/** Check for a newer version via `check_for_update`. Throws when the command fails. */
+export async function checkForUpdate(): Promise<UpdateCheckResult> {
+  if (!inTauri()) return { status: "unavailable" };
+  const info = await callStrict<BackendUpdateInfo | null>("check_for_update");
+  if (!info || info.available === false || typeof info.version !== "string" || !info.version) {
+    return { status: "up-to-date" };
+  }
+  return {
+    status: "available",
+    update: { version: info.version, notes: typeof info.notes === "string" && info.notes ? info.notes : undefined },
+  };
+}
+
+/** Download, install and relaunch via `download_and_install_update`. Throws on failure. */
+export async function downloadAndInstallUpdate(): Promise<void> {
+  await callStrict<void>("download_and_install_update");
+}

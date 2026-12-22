@@ -1,5 +1,6 @@
 //! Away Shield Mac — Tauri backend (application-level leave-desk lock).
 
+mod ai_status;
 mod autostart;
 mod hotkey;
 mod input_guard;
@@ -9,6 +10,7 @@ mod settings_store;
 mod shield;
 mod touch_id;
 mod tray;
+mod updater;
 pub mod unlock;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -242,6 +244,8 @@ async fn arm_lock(app: AppHandle, state: &AppState) -> Result<LockOutcome, Strin
     start_monitor_watch(&app, state);
 
     let _ = app.emit("shield-locked", true);
+    // Push current AI agent cards so the lock overlay does not wait for the next poll.
+    ai_status::publish(&app, true);
     if let Some(msg) = input_warning {
         let _ = app.emit("input-guard-warning", msg);
     }
@@ -602,6 +606,16 @@ pub fn run() {
                 eprintln!("away-shield-mac: autostart plugin failed: {err}");
             }
 
+            // Updater: never check on startup — frontend calls check_for_update.
+            if let Err(err) = app
+                .handle()
+                .plugin(tauri_plugin_updater::Builder::new().build())
+            {
+                eprintln!("away-shield-mac: updater plugin failed: {err}");
+            }
+
+            ai_status::start_watcher(app.handle());
+
             if let Err(err) = hotkey::install_plugin(app.handle()) {
                 eprintln!("away-shield-mac: global-shortcut plugin failed: {err}");
             } else {
@@ -692,6 +706,9 @@ pub fn run() {
             unlock_touch_id,
             touch_id_status,
             focus_lock_overlay,
+            updater::check_for_update,
+            updater::download_and_install_update,
+            ai_status::get_ai_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building away-shield-mac")

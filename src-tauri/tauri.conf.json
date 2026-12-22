@@ -31,6 +31,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -42,5 +43,12 @@
       "minimumSystemVersion": "11.0"
     }
   },
-  "plugins": {}
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZFQjJBRDhEMjQ1OEM0MkIKUldRcnhGZ2tqYTJ5YnU2dG5vYXVib25PckpjcThVTEpFdm9qOUF0Nk9FdmExb2dvY0pDR3FoWHEK",
+      "endpoints": [
+        "https://github.com/pfyangf/away-shield-mac/releases/latest/download/latest.json"
+      ]
+    }
+  }
 }

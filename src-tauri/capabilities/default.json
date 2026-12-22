@@ -21,12 +21,16 @@
     "core:window:allow-set-size",
     "core:window:allow-set-skip-taskbar",
     "core:window:allow-set-fullscreen",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
     "core:webview:allow-create-webview-window",
     "core:webview:allow-webview-close",
     "global-shortcut:allow-is-registered",
     "global-shortcut:allow-register",
     "global-shortcut:allow-unregister",
     "global-shortcut:allow-unregister-all",
-    "autostart:default"
+    "autostart:default",
+    "updater:default"
   ]
 }

@@ -10,7 +10,12 @@ import {
   type AppStatus,
   type BackendSettings,
   type TouchIdStatus,
+  checkForUpdate,
+  downloadAndInstallUpdate,
+  updaterAvailable,
+  type UpdateInfo,
 } from "./backend";
+import { AI_QUICK_TOOLS, getAiQuickPrompt } from "./ai-quick";
 import {
   APPEARANCES,
   loadPrefs,
@@ -48,6 +53,20 @@ let recording = false;
 let recordError = "";
 let note = "";
 let version = "0.1.0";
+
+type UpdateState =
+  | "idle"
+  | "checking"
+  | "unavailable"
+  | "up-to-date"
+  | "available"
+  | "installing"
+  | "installed"
+  | "error";
+let updateState: UpdateState = "idle";
+let updateInfo: UpdateInfo | null = null;
+let updateError = "";
+let copiedTool = "";
 
 // ---------------------------------------------------------------- helpers
 
@@ -89,7 +108,7 @@ function hotkeyLabel(h: string): string {
 function settingsWin(p: Page, body: string, title: string): string {
   return (
     '<div class="setwin">' +
-    '<div class="side"><div class="traffic" data-tauri-drag-region>' +
+    '<div class="side"><div class="traffic" data-tauri-drag-region="deep">' +
     '<button type="button" data-win="close" aria-label="关闭"></button><button type="button" data-win="minimize" aria-label="最小化"></button><button type="button" data-win="zoom" aria-label="缩放"></button></div>' +
     '<div class="app"><img src="/assets/app-icon.png" alt=""><span>Away Shield</span></div>' +
     NAV.map(
@@ -97,8 +116,142 @@ function settingsWin(p: Page, body: string, title: string): string {
         `<button type="button" class="nav ${k === p ? "sel" : ""}" data-page="${k}"><span class="ic ${c}">${ic(i)}</span><span>${n}</span></button>`,
     ).join("") +
     `<div class="foot">版本 ${esc(version)}</div></div>` +
-    `<div class="content"><div class="toolbar" data-tauri-drag-region>${title}</div><div class="pane">${body}</div></div></div>`
+    `<div class="content"><div class="toolbar" data-tauri-drag-region="deep">${title}</div><div class="pane">${body}</div></div></div>`
   );
+}
+
+
+// ---------------------------------------------------------------- software update (通用)
+
+function updateStatusText(): string {
+  switch (updateState) {
+    case "checking":
+      return "正在检查更新…";
+    case "unavailable":
+      return "暂时无法检查更新";
+    case "up-to-date":
+      return "已是最新版本";
+    case "available":
+      return updateInfo ? `发现新版本 ${esc(updateInfo.version)}` : "发现新版本";
+    case "installing":
+      return "正在下载并安装更新…";
+    case "installed":
+      return "更新已安装，正在重启…";
+    case "error":
+      return updateError || "检查更新失败，请稍后重试";
+    default:
+      return "";
+  }
+}
+
+function updateGroup(): string {
+  const busy = updateState === "checking" || updateState === "installing" || updateState === "installed";
+  const checkBtn = `<button type="button" class="btn" data-update="check" ${busy ? "disabled" : ""}>${updateState === "checking" ? "检查中…" : "检查更新"}</button>`;
+  const actions =
+    updateState === "available" || updateState === "installing"
+      ? `<button type="button" class="btn primary" data-update="install" ${updateState === "installing" ? "disabled" : ""}>${updateState === "installing" ? "安装中…" : "下载并安装"}</button>`
+      : "";
+  const status = updateStatusText();
+  const statusCls = updateState === "error" ? "upd-status err" : "upd-status";
+  const notes =
+    (updateState === "available" || updateState === "installing") && updateInfo?.notes
+      ? `<div class="note upd-notes">${esc(updateInfo.notes)}</div>`
+      : "";
+  const bar = updateState === "installing" ? '<div class="upd-bar-row"><div class="upd-bar indet"><i style="width:100%"></i></div></div>' : "";
+  return (
+    '<div class="group-title mt">软件更新</div><div class="group">' +
+    row("当前版本", "Away Shield", `<span class="val">${esc(version)}</span>`) +
+    row(
+      "检查更新",
+      status ? `<span class="${statusCls}" role="status">${status}</span>` : "查看是否有新版本",
+      `<span class="upd-actions">${actions}${checkBtn}</span>`,
+    ) +
+    bar +
+    "</div>" +
+    notes
+  );
+}
+
+async function runUpdate(action: string) {
+  if (action === "check") {
+    if (updateState === "installing" || updateState === "installed") return;
+    if (!updaterAvailable()) {
+      updateState = "unavailable";
+      render();
+      return;
+    }
+    updateState = "checking";
+    updateError = "";
+    render();
+    try {
+      const r = await checkForUpdate();
+      if (r.status === "available") {
+        updateInfo = r.update;
+        updateState = "available";
+      } else if (r.status === "up-to-date") {
+        updateInfo = null;
+        updateState = "up-to-date";
+      } else {
+        updateState = "unavailable";
+      }
+    } catch (err) {
+      updateError = typeof err === "string" && err ? `检查更新失败：${err}` : "检查更新失败，请稍后重试";
+      updateState = "error";
+    }
+  } else if (action === "install" && updateState === "available") {
+    updateState = "installing";
+    render();
+    try {
+      await downloadAndInstallUpdate();
+      // The backend relaunches the app after installing.
+      updateState = "installed";
+    } catch (err) {
+      updateError = typeof err === "string" && err ? `下载或安装更新失败：${err}` : "下载或安装更新失败，请稍后重试";
+      updateState = "error";
+    }
+  }
+  render();
+}
+
+// ---------------------------------------------------------------- AI quick access (AI 编程工具)
+
+function quickAccessGroup(): string {
+  const rows = AI_QUICK_TOOLS.map((t) => {
+    const prompt = getAiQuickPrompt(t.id);
+    const ready = typeof prompt === "string" && prompt.length > 0;
+    const copied = copiedTool === t.id;
+    const right = ready
+      ? `<button type="button" class="btn" data-copy-prompt="${esc(t.id)}">${copied ? "已复制" : "复制接入说明"}</button>`
+      : `<span class="tag">待提供</span><button type="button" class="btn" data-copy-prompt="${esc(t.id)}" disabled aria-disabled="true" title="接入说明尚未提供">复制接入说明</button>`;
+    return row(
+      `<span style="display:inline-flex;align-items:center;gap:9px"><span class="tool-ic">${esc(t.icon)}</span>${esc(t.name)}</span>`,
+      "",
+      `<span class="qa-right">${right}</span>`,
+    );
+  }).join("");
+  return (
+    '<div class="group-title mt">快速接入</div><div class="group">' +
+    rows +
+    '</div><div class="note">复制对应工具的接入说明，粘贴给该工具，由它自行接入并在运行时上报任务状态。</div>'
+  );
+}
+
+async function copyQuickPrompt(id: string) {
+  const prompt = getAiQuickPrompt(id);
+  if (!prompt) return;
+  try {
+    await navigator.clipboard.writeText(prompt);
+    copiedTool = id;
+    render();
+    window.setTimeout(() => {
+      if (copiedTool === id) {
+        copiedTool = "";
+        if (page === "ai") render();
+      }
+    }, 1600);
+  } catch {
+    /* clipboard unavailable */
+  }
 }
 
 // ---------------------------------------------------------------- pages
@@ -119,7 +272,8 @@ function pageGeneral(): string {
       (recordError ? `<div class="inline-msg">${esc(recordError)}</div>` : "") +
       (recording
         ? ""
-        : '<div class="note">默认快捷键 ⇧⌘L。点击快捷键框后按下新的组合即可更改；需包含至少一个修饰键（⌘、⌥、⌃、⇧）。</div>'),
+        : '<div class="note">默认快捷键 ⇧⌘L。点击快捷键框后按下新的组合即可更改；需包含至少一个修饰键（⌘、⌥、⌃、⇧）。</div>') +
+      updateGroup(),
     "通用",
   );
 }
@@ -194,7 +348,8 @@ function pageAi(): string {
       '</div><div class="group-title mt">已安装的工具</div><div class="group">' +
       tools +
       "</div>" +
-      '<div class="note">只列出本机已安装的工具。开启时会先备份各工具原有配置，关闭后还原。</div>',
+      '<div class="note">只列出本机已安装的工具。开启时会先备份各工具原有配置，关闭后还原。</div>' +
+      quickAccessGroup(),
     "AI 编程工具",
   );
 }
@@ -478,6 +633,7 @@ async function windowAction(kind: string) {
     const win = w.getCurrentWindow();
     if (kind === "close") await win.hide();
     else if (kind === "minimize") await win.minimize();
+    else if (kind === "zoom") await win.toggleMaximize();
   } catch {
     /* permission missing: ignore */
   }
@@ -508,6 +664,12 @@ function bind() {
   app.querySelector("[data-change-pin]")?.addEventListener("click", () => openPinSheet());
   app.querySelectorAll<HTMLElement>("[data-win]").forEach((b) =>
     b.addEventListener("click", () => void windowAction(b.dataset.win as string)),
+  );
+  app.querySelectorAll<HTMLButtonElement>("[data-update]").forEach((b) =>
+    b.addEventListener("click", () => void runUpdate(b.dataset.update as string)),
+  );
+  app.querySelectorAll<HTMLButtonElement>("[data-copy-prompt]").forEach((b) =>
+    b.addEventListener("click", () => void copyQuickPrompt(b.dataset.copyPrompt as string)),
   );
 }
 
@@ -588,6 +750,14 @@ function applyPreview(name: string) {
   };
   page = map[name] ?? "general";
   recording = name === "settings-general-recording";
+  // Screenshot-only states for the update entry (design review; never calls a backend).
+  const upd = q.get("update");
+  if (upd === "available") {
+    updateInfo = { version: q.get("latest") || "0.2.0" };
+    updateState = upd;
+  } else if (upd === "unavailable") {
+    updateState = "unavailable";
+  }
   return false;
 }
 
