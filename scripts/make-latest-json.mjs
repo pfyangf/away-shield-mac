@@ -59,9 +59,23 @@ if (!assets.some((a) => typeof a.name === "string" && a.name.endsWith(".dmg"))) 
 }
 
 const prefix = "https://github.com/" + repo + "/releases/download/" + tag + "/";
-const url = archive.browser_download_url;
-if (typeof url !== "string" || !url.startsWith(prefix)) {
-  throw new Error("updater asset URL does not point at " + prefix + ": " + url);
+const expectedUrl = prefix + archive.name;
+const reportedUrl = archive.browser_download_url;
+// Draft releases expose assets under /releases/download/untagged-<id>/<name>.
+// After publish those URLs become /releases/download/<tag>/<name>, so write the
+// published URL. Only this repo and this archive filename are accepted.
+const draftPrefix = "https://github.com/" + repo + "/releases/download/";
+let url;
+if (reportedUrl === expectedUrl) {
+  url = reportedUrl;
+} else if (typeof reportedUrl === "string" && reportedUrl.startsWith(draftPrefix) && reportedUrl.endsWith("/" + archive.name)) {
+  const draftTag = reportedUrl.slice(draftPrefix.length, reportedUrl.length - archive.name.length - 1);
+  if (/^untagged-[0-9a-f]+$/.test(draftTag)) {
+    url = expectedUrl;
+  }
+}
+if (!url) {
+  throw new Error("updater asset URL does not point at " + prefix + ": " + reportedUrl);
 }
 
 const platform = { signature, url };
