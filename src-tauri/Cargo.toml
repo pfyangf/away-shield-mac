@@ -1,6 +1,6 @@
 [package]
 name = "away-shield-mac"
-version = "0.1.1"
+version = "0.1.2"
 description = "macOS leave-desk lock overlay with app PIN"
 authors = ["Pengfei Yang"]
 edition = "2021"
@@ -27,7 +27,7 @@ dirs = "6"
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSRunningApplication", "NSWindow", "NSResponder", "NSGraphics"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSRunningApplication", "NSWindow", "NSResponder", "NSGraphics", "NSScreen"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
 objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "block2", "LAContext", "LAError", "LAPublicDefines"] }
 

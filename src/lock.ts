@@ -172,22 +172,63 @@ const pill = (t: AiTask) =>
     ? `<span class="ai-pill done">${ic("i-check", "ai-check")}<span>${esc(t.label)}</span></span>`
     : `<span class="ai-pill ${t.state}"><i class="ai-dot"></i><span>${esc(t.label)}</span></span>`;
 
+// Active sessions (waiting + running) shown per tool before the read-only "另有 N 条未列出" line.
+const AI_ACTIVE_LIMIT = 3;
+
+function aiChips(waiting: number, running: number, done: number): string {
+  const chip = (kind: string, n: number) =>
+    n > 0 ? `<span class="stat-chip ${kind}"><i></i>${n}</span>` : "";
+  const chips = chip("waiting", waiting) + chip("running", running) + chip("done", done);
+  return chips ? `<span class="ai-chips">${chips}</span>` : "";
+}
+
+function aiTaskRow(t: AiTask): string {
+  const cls = t.state === "waiting" ? "ai-row prio-wait" : "ai-row";
+  return `<div class="${cls}"><span class="ai-title">${esc(t.title)}</span>${pill(t)}</div>`;
+}
+
+/**
+ * Per tool: waiting first, then running, at most AI_ACTIVE_LIMIT active rows in total
+ * (waiting takes slots first). The rest becomes one read-only "另有 N 条未列出" line.
+ * Completed tasks collapse into one "已完成 N 条" row, except when a tool has exactly
+ * one completed task and nothing active: that single task is shown as a full row.
+ */
+function aiGroupHtml(g: AiGroup, gi: number): string {
+  const tasks = Array.isArray(g.tasks) ? g.tasks : [];
+  const waiting = tasks.filter((t) => t.state === "waiting");
+  const running = tasks.filter((t) => t.state === "running");
+  const done = tasks.filter((t) => t.state === "done");
+  const waitShown = waiting.slice(0, AI_ACTIVE_LIMIT);
+  const runShown = running.slice(0, Math.max(0, AI_ACTIVE_LIMIT - waitShown.length));
+  const shown = [...waitShown, ...runShown];
+  const overflow = waiting.length + running.length - shown.length;
+  const active = waiting.length + running.length;
+
+  const icon = g.tool === "codex" ? "i-code" : "i-spark";
+  const head = `<div class="ai-head"><span class="ai-tool ${esc(g.tool)}">${ic(icon)}<span>${esc(g.name)}</span></span>${aiChips(
+    waiting.length,
+    running.length,
+    done.length,
+  )}</div>`;
+
+  const rows = shown.map(aiTaskRow);
+  if (overflow > 0) rows.push(`<div class="ai-more">另有 ${overflow} 条未列出</div>`);
+  if (done.length === 1 && active === 0) {
+    rows.push(aiTaskRow(done[0]));
+  } else if (done.length > 0) {
+    rows.push(
+      `<div class="ai-row summary">${donePill()}<span class="summary-label"><b>${done.length}</b> 条</span></div>`,
+    );
+  }
+  return (gi > 0 ? '<div class="sec-div"></div>' : "") + head + rows.join('<div class="row-div"></div>');
+}
+
+const donePill = () => `<span class="ai-pill done">${ic("i-check", "ai-check")}<span>已完成</span></span>`;
+
 function aiCardHtml(): string {
   const groups = state.aiGroups;
   if (!groups.length) return "";
-  const body = groups
-    .map((g, gi) => {
-      const icon = g.tool === "codex" ? "i-code" : "i-spark";
-      const head = `<div class="ai-head"><span class="ai-tool ${esc(g.tool)}">${ic(icon)}<span>${esc(g.name)}</span></span>${
-        g.tasks.length > 1 ? `<span class="ai-count">${g.tasks.length}</span>` : ""
-      }</div>`;
-      const rows = g.tasks
-        .map((t) => `<div class="ai-row"><span class="ai-title">${esc(t.title)}</span>${pill(t)}</div>`)
-        .join('<div class="row-div"></div>');
-      return (gi > 0 ? '<div class="sec-div"></div>' : "") + head + rows;
-    })
-    .join("");
-  return `<div class="ai-card">${body}</div>`;
+  return `<div class="ai-card">${groups.map(aiGroupHtml).join("")}</div>`;
 }
 
 function render(keepValue = true) {

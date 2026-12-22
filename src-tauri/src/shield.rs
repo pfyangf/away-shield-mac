@@ -17,6 +17,12 @@
 //!   shown on every Space and over full-screen apps as far as public AppKit
 //!   allows. Secure system surfaces (e.g. the login window, some system
 //!   dialogs) are outside what an app-level window can cover.
+//! - macOS multi-display: after create/reuse, each overlay is pinned with
+//!   `NSWindow::setFrame_display` to the matching `NSScreen::frame`. Builder
+//!   `position`/`inner_size` alone is not trusted for secondary displays.
+//!   The reported bug (only the display under the cursor is covered) is
+//!   consistent with a secondary overlay landing on the active screen, but
+//!   that placement has not been observed on a Mac from this machine.
 
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
@@ -173,6 +179,67 @@ pub fn should_rebuild(locked: bool, previous: &[MonitorRect], current: &[Monitor
     locked && previous != current
 }
 
+/// Height in points of the AppKit primary screen (menu-bar screen, origin 0,0).
+/// `NSScreen::screens` lists that screen first; its frame origin is (0, 0).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn primary_screen_height(frames: &[(f64, f64, f64, f64)]) -> Option<f64> {
+    frames
+        .iter()
+        .find(|frame| frame.0.abs() < 0.5 && frame.1.abs() < 0.5)
+        .or_else(|| frames.first())
+        .map(|frame| frame.3)
+}
+
+/// AppKit screen frame (points, origin bottom-left of the primary screen) to
+/// the top-left origin used by `CGDisplayBounds`, which is what `MonitorRect`
+/// stores after dividing tao's physical position by the scale factor.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn appkit_frame_to_cg_origin(
+    frame: (f64, f64, f64, f64),
+    primary_height: f64,
+) -> (f64, f64) {
+    let (x, y, _w, h) = frame;
+    (x, primary_height - (y + h))
+}
+
+/// Match score between a tao-derived `MonitorRect` and one `NSScreen` frame.
+/// Lower is better. Origins are compared in the same top-left coordinate
+/// system. Size is only a tie-breaker: tao's macOS monitor size is
+/// `CGDisplayPixelsWide/High`, which can be about 2× the AppKit point size on
+/// a Retina display, and that factor is tolerated.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn screen_match_score(
+    target: &MonitorRect,
+    frame: (f64, f64, f64, f64),
+    primary_height: f64,
+) -> f64 {
+    let (cx, cy) = appkit_frame_to_cg_origin(frame, primary_height);
+    let (_sx, _sy, sw, sh) = frame;
+    let x_dist = (cx - target.x).abs();
+    let y_dist = (cy - target.y).abs();
+    let width_ratio = if target.w > 1.0 { sw / target.w } else { 1.0 };
+    let height_ratio = if target.h > 1.0 { sh / target.h } else { 1.0 };
+    let ratio_penalty = |ratio: f64| {
+        (ratio - 1.0)
+            .abs()
+            .min((ratio - 0.5).abs())
+            .min((ratio - 2.0).abs())
+    };
+    x_dist + y_dist + ratio_penalty(width_ratio) * 50.0 + ratio_penalty(height_ratio) * 50.0
+}
+
+/// Index of the best-matching screen frame for `target`, if any frames exist.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn best_screen_index(target: &MonitorRect, frames: &[(f64, f64, f64, f64)]) -> Option<usize> {
+    let primary_height = primary_screen_height(frames)?;
+    frames
+        .iter()
+        .enumerate()
+        .map(|(i, &frame)| (i, screen_match_score(target, frame, primary_height)))
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)
+}
+
 /// Create one overlay per monitor. Returns the labels that were created.
 pub fn show_overlays(app: &AppHandle) -> Result<Vec<String>, String> {
     let layout = monitor_layout(app)?;
@@ -232,7 +299,7 @@ pub fn sync_overlays(app: &AppHandle) -> Result<Vec<String>, String> {
             }
             let _ = w.set_always_on_top(true);
             let _ = w.set_visible_on_all_workspaces(true);
-            apply_macos_coverage(&w);
+            apply_macos_coverage(&w, rect.as_ref());
             let _ = w.show();
         } else {
             build_overlay(app, label, rect.as_ref(), label == PRIMARY_LABEL)?;
@@ -258,10 +325,19 @@ fn build_overlay(
             let _ = existing.set_position(tauri::LogicalPosition::new(r.x, r.y));
             let _ = existing.set_size(tauri::LogicalSize::new(r.w, r.h));
         }
-        apply_macos_coverage(&existing);
+        let _ = existing.set_always_on_top(true);
+        let _ = existing.set_visible_on_all_workspaces(true);
+        apply_macos_coverage(&existing, rect);
+        // Reuse path used to skip show(). Unlock normally closes overlays, but
+        // a display-change sync hides overlays whose monitor disappeared
+        // instead of closing them, and that hidden window can be reused.
+        let _ = existing.unminimize();
+        let _ = existing.show();
         return Ok(());
     }
 
+    // Create hidden first, then pin + show. Creating visible lets AppKit place
+    // the window on the mouse's screen before our position takes effect.
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("lock.html".into()))
         .title("Away Shield")
         .decorations(false)
@@ -274,7 +350,7 @@ fn build_overlay(
         .closable(false)
         .transparent(true)
         .shadow(false)
-        .visible(true)
+        .visible(false)
         .focused(focused)
         .background_color(tauri::window::Color(0, 0, 0, 0));
 
@@ -285,18 +361,31 @@ fn build_overlay(
     }
 
     let window = builder.build().map_err(|e| format!("create {label}: {e}"))?;
+    if let Some(r) = rect {
+        // Re-assert after create (tao docs / tauri#15250): macOS builder
+        // position alone is not reliable for secondary displays.
+        let _ = window.set_size(tauri::LogicalSize::new(r.w, r.h));
+        let _ = window.set_position(tauri::LogicalPosition::new(r.x, r.y));
+    }
     let _ = window.set_visible_on_all_workspaces(true);
-    apply_macos_coverage(&window);
+    apply_macos_coverage(&window, rect);
+    let _ = window.show();
+    if focused {
+        let _ = window.set_focus();
+    }
     Ok(())
 }
 
-/// Raise the native NSWindow above the menu bar / Dock and join all Spaces.
+/// Raise the native NSWindow above the menu bar / Dock, join all Spaces, and
+/// pin the frame to the matching NSScreen so every display is covered.
 #[cfg(target_os = "macos")]
-fn apply_macos_coverage(window: &WebviewWindow) {
+fn apply_macos_coverage(window: &WebviewWindow, target: Option<&MonitorRect>) {
     let label = window.label().to_string();
+    let target = target.cloned();
     let result = window.with_webview(move |webview| {
+        use objc2::MainThreadMarker;
         use objc2_app_kit::{
-            NSWindow, NSWindowCollectionBehavior, NSScreenSaverWindowLevel,
+            NSScreen, NSScreenSaverWindowLevel, NSWindow, NSWindowCollectionBehavior,
         };
 
         let ptr = webview.ns_window();
@@ -304,7 +393,7 @@ fn apply_macos_coverage(window: &WebviewWindow) {
             eprintln!("away-shield-mac: {label}: ns_window is null");
             return;
         }
-        // with_webview runs on the main thread, which NSWindow requires.
+        // with_webview runs on the main thread, which NSWindow / NSScreen require.
         unsafe {
             let ns_window: &NSWindow = &*(ptr as *const NSWindow);
             ns_window.setLevel(NSScreenSaverWindowLevel);
@@ -313,6 +402,33 @@ fn apply_macos_coverage(window: &WebviewWindow) {
                     | NSWindowCollectionBehavior::FullScreenAuxiliary
                     | NSWindowCollectionBehavior::Stationary,
             );
+
+            if let Some(ref target) = target {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let screens = NSScreen::screens(mtm);
+                    let count = screens.count();
+                    let mut frames: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let f = screens.objectAtIndex(i).frame();
+                        frames.push((f.origin.x, f.origin.y, f.size.width, f.size.height));
+                    }
+                    if let Some(idx) = best_screen_index(target, &frames) {
+                        let screen = screens.objectAtIndex(idx);
+                        ns_window.setFrame_display(screen.frame(), true);
+                    } else {
+                        eprintln!(
+                            "away-shield-mac: {label}: no NSScreen matched target={target:?} frames={frames:?}"
+                        );
+                    }
+                } else {
+                    eprintln!(
+                        "away-shield-mac: {label}: NSScreen lookup skipped off the main thread"
+                    );
+                }
+            }
+
+            // Ensure the overlay is ordered in even if AppKit deferred show.
+            ns_window.orderFrontRegardless();
         }
     });
     if let Err(err) = result {
@@ -321,7 +437,7 @@ fn apply_macos_coverage(window: &WebviewWindow) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn apply_macos_coverage(_window: &WebviewWindow) {}
+fn apply_macos_coverage(_window: &WebviewWindow, _target: Option<&MonitorRect>) {}
 
 pub fn hide_overlays(app: &AppHandle) -> Result<(), String> {
     let labels: Vec<String> = app
@@ -344,7 +460,23 @@ mod tests {
     use super::*;
 
     fn rect(x: f64, primary: bool) -> MonitorRect {
-        MonitorRect { x, y: 0.0, w: 100.0, h: 100.0, primary }
+        MonitorRect {
+            x,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+            primary,
+        }
+    }
+
+    fn rect_xy(x: f64, y: f64, w: f64, h: f64, primary: bool) -> MonitorRect {
+        MonitorRect {
+            x,
+            y,
+            w,
+            h,
+            primary,
+        }
     }
 
     #[test]
@@ -366,7 +498,10 @@ mod tests {
     fn labels_follow_primary_and_sinks() {
         let plan = plan_labels(&[rect(0.0, false), rect(100.0, true), rect(200.0, false)]);
         let labels: Vec<&str> = plan.iter().map(|(l, _)| l.as_str()).collect();
-        assert_eq!(labels, vec!["shield-sink-0", "shield-primary", "shield-sink-1"]);
+        assert_eq!(
+            labels,
+            vec!["shield-sink-0", "shield-primary", "shield-sink-1"]
+        );
         let headless = plan_labels(&[]);
         assert_eq!(headless.len(), 1);
         assert_eq!(headless[0].0, PRIMARY_LABEL);
@@ -380,5 +515,57 @@ mod tests {
         assert!(!should_rebuild(true, &one, &one));
         assert!(should_rebuild(true, &one, &two));
         assert!(should_rebuild(true, &two, &one));
+    }
+
+    #[test]
+    fn best_screen_picks_external_by_x_origin() {
+        // Laptop (primary) + external to the right, AppKit points.
+        let frames = [(0.0, 0.0, 1512.0, 982.0), (1512.0, 0.0, 1920.0, 1080.0)];
+        let laptop = rect_xy(0.0, 0.0, 1512.0, 982.0, true);
+        let external = rect_xy(1512.0, 0.0, 1920.0, 1080.0, false);
+        assert_eq!(best_screen_index(&laptop, &frames), Some(0));
+        assert_eq!(best_screen_index(&external, &frames), Some(1));
+    }
+
+    #[test]
+    fn best_screen_matches_display_stacked_above() {
+        // External above the laptop. CG top-left y is negative; AppKit y is
+        // the laptop height. Comparing the two y values directly picks the laptop.
+        let frames = [(0.0, 0.0, 1512.0, 982.0), (0.0, 982.0, 1920.0, 1080.0)];
+        let laptop = rect_xy(0.0, 0.0, 1512.0, 982.0, true);
+        let above = rect_xy(0.0, -1080.0, 1920.0, 1080.0, false);
+        assert_eq!(best_screen_index(&laptop, &frames), Some(0));
+        assert_eq!(best_screen_index(&above, &frames), Some(1));
+    }
+
+    #[test]
+    fn best_screen_matches_display_stacked_below() {
+        // External below the laptop. CG y is the laptop height; AppKit y is negative.
+        let frames = [(0.0, 0.0, 1512.0, 982.0), (0.0, -1080.0, 1920.0, 1080.0)];
+        let laptop = rect_xy(0.0, 0.0, 1512.0, 982.0, true);
+        let below = rect_xy(0.0, 982.0, 1920.0, 1080.0, false);
+        assert_eq!(best_screen_index(&laptop, &frames), Some(0));
+        assert_eq!(best_screen_index(&below, &frames), Some(1));
+    }
+
+    #[test]
+    fn best_screen_matches_external_on_the_left() {
+        let frames = [(0.0, 0.0, 1512.0, 982.0), (-1920.0, 0.0, 1920.0, 1080.0)];
+        let left = rect_xy(-1920.0, 0.0, 1920.0, 1080.0, false);
+        assert_eq!(best_screen_index(&left, &frames), Some(1));
+    }
+
+    #[test]
+    fn best_screen_tolerates_double_scale_width() {
+        // tao may report logical width as native pixels (2× points) on retina.
+        let frames = [(0.0, 0.0, 1512.0, 982.0), (1512.0, 0.0, 1920.0, 1080.0)];
+        let external_double = rect_xy(1512.0, 0.0, 3840.0, 2160.0, false);
+        assert_eq!(best_screen_index(&external_double, &frames), Some(1));
+    }
+
+    #[test]
+    fn best_screen_empty_frames() {
+        let target = rect(0.0, true);
+        assert_eq!(best_screen_index(&target, &[]), None);
     }
 }

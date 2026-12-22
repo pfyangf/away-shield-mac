@@ -89,19 +89,18 @@ svg{fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-l
 .minimal-err{position:absolute;z-index:2;right:2.8%;bottom:calc(3.4% + 48px);color:#ff8a8a;font-size:12px;text-align:right;width:270px;text-shadow:0 1px 6px #000a}
 
 /* AI card */
-.ai-card{position:absolute;z-index:3;top:50%;right:5.5%;transform:translateY(-50%);width:470px;color:#fff;border-radius:22px;padding:18px 22px;
+.ai-card{position:absolute;z-index:3;top:50%;right:5.5%;transform:translateY(-50%);width:420px;color:#fff;border-radius:22px;padding:16px 18px 14px;
   background:linear-gradient(#ffffff17 0%,#ffffff04 45%,#0000 100%),#12151c9e;border:1px solid #ffffff29;backdrop-filter:blur(22px) saturate(1.15);
   box-shadow:inset 0 1px #ffffff29,0 22px 44px #00000070,0 3px 8px #00000038}
-.screen.minimal .ai-card{left:50%;right:auto;transform:translate(-50%,-50%);width:500px}
-.ai-head{display:flex;justify-content:space-between;align-items:center;padding-bottom:6px}
+.screen.minimal .ai-card{left:50%;right:auto;transform:translate(-50%,-50%);width:440px}
+.ai-head{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:2px 2px 8px}
 .ai-tool{display:inline-flex;align-items:center;gap:7px;color:#fff9;font-size:14px;font-weight:600}
 .ai-tool svg{width:13px;height:13px;stroke-width:2}
 .ai-tool.claude svg{color:#d99b6ceb;fill:#d99b6c40}
 .ai-tool.codex svg{color:#8cc8ffeb}
-.ai-count{color:#ffffff6b;font-size:13px;font-weight:500;font-variant-numeric:tabular-nums}
-.ai-row{display:flex;justify-content:space-between;align-items:center;gap:14px;padding:12px 0}
-.ai-title{flex:auto;min-width:0;color:#fffffff2;font-size:16px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ai-pill{display:inline-flex;align-items:center;gap:7px;flex:none;white-space:nowrap;border-radius:999px;padding:5px 11px;font-size:13px;font-weight:520;line-height:1.2}
+.ai-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 2px}
+.ai-title{flex:auto;min-width:0;color:#fffffff0;font-size:14.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ai-pill{display:inline-flex;align-items:center;gap:7px;flex:none;white-space:nowrap;border-radius:999px;padding:4px 10px;font-size:12.5px;font-weight:520;line-height:1.2}
 .ai-pill.waiting{color:#fcd34d;background:#f5a52429;border:.5px solid #f5a5244d}
 .ai-pill.running{color:#ffffffe0;background:#ffffff14;border:.5px solid #ffffff1a}
 .ai-pill.done{color:#86efac;background:#4ade801f;border:.5px solid #4ade8038}
@@ -110,10 +109,29 @@ svg{fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-l
 .waiting .ai-dot{background:#f5a524}.waiting .ai-dot:before{background:#f5a5245c}
 .running .ai-dot{background:#60a5fa}.running .ai-dot:before{background:#60a5fa57}
 .ai-check{color:#4ade80;stroke-width:2.6!important;width:12px!important;height:12px!important}
-.row-div{height:1px;background:#fff1}
-.sec-div{height:1px;background:#ffffff1a;margin:10px 0}
+.row-div{height:1px;background:#ffffff0e}
+.sec-div{height:1px;background:#ffffff18;margin:8px 0}
 .screen.hide-titles .ai-title{display:none}
-.screen.hide-titles .ai-row{justify-content:flex-start;padding:10px 0}
+.screen.hide-titles .ai-row:not(.summary){justify-content:flex-start;padding:10px 2px}
+/* Hide-titles: narrower card; summary rows stay left aligned either way. */
+.screen.hide-titles .ai-card{width:360px}
+.screen.minimal.hide-titles .ai-card{width:380px}
+/* Per-state counts in the tool header; a chip is rendered only when its count is > 0. */
+.ai-chips{display:inline-flex;align-items:center;gap:4px;flex:none}
+.stat-chip{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:999px;border:.5px solid transparent;font-size:11px;font-weight:560;font-variant-numeric:tabular-nums}
+.stat-chip i{width:5px;height:5px;border-radius:50%;background:currentColor;display:block}
+.stat-chip.waiting{color:#fcd34d;background:#f5a52424;border-color:#f5a52440}
+.stat-chip.running{color:#93c5fd;background:#3b82f624;border-color:#3b82f640}
+.stat-chip.done{color:#86efac;background:#4ade8018;border-color:#4ade8030}
+/* Waiting rows: static emphasis only, no breathing animation. */
+.ai-row.prio-wait .ai-title{color:#fff}
+.ai-pill.waiting{box-shadow:0 0 0 1px #f5a52422}
+/* Completed tasks collapsed into one read-only row. */
+.ai-row.summary{justify-content:flex-start;gap:10px;padding:8px 2px}
+.summary-label{color:#ffffff8f;font-size:13px;font-weight:500}
+.summary-label b{color:#ffffffc9;font-weight:600;font-variant-numeric:tabular-nums}
+/* Active sessions beyond the per-tool limit: read-only text, not clickable. */
+.ai-more{padding:8px 2px 4px;color:#ffffff99;font-size:12.5px;font-weight:520;letter-spacing:.01em;pointer-events:none;cursor:default}
 
 /* secondary display: same overlay, no AI card */
 .screen.secondary .ai-card{display:none}
