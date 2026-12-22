@@ -65,6 +65,18 @@ pub struct AiGroup {
     pub tasks: Vec<AiTask>,
 }
 
+/// A tool that has written an intake file (connected), independent of stale/running.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectedTool {
+    /// Normalized tool id (\`claude\`, \`orca\`, or a custom id chosen by the agent).
+    pub tool: String,
+    /// Display name: prefer the \`name\` field in the file, else a known default.
+    pub name: String,
+    /// \`true\` when this tool currently has a non-stale group in \`load_groups()\`
+    /// (i.e. would show on the lock card). Separate from "connected".
+    pub active: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawTask {
     title: Option<String>,
@@ -377,10 +389,151 @@ pub fn start_watcher(app: &AppHandle) {
         .ok();
 }
 
+/// Peek tool id + display name from a raw group without applying the stale
+/// filter or requiring non-empty tasks. Used only for the connected-tools list.
+fn peek_group_identity(raw: RawGroup, fallback_tool: Option<&str>) -> Option<(String, String)> {
+    let tool_src = raw
+        .tool
+        .or(raw.id)
+        .or_else(|| fallback_tool.map(|s| s.to_string()))
+        .unwrap_or_else(|| "ai".into());
+    let tool = normalize_tool(&tool_src);
+    if tool.is_empty() {
+        return None;
+    }
+    let name = raw
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_name_for_tool(&tool));
+    Some((tool, name))
+}
+
+fn identities_from_bytes(raw: &[u8], fallback_tool: Option<&str>) -> Vec<(String, String)> {
+    let text = match std::str::from_utf8(raw) {
+        Ok(t) => t.trim(),
+        Err(_) => return Vec::new(),
+    };
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let parsed: SnapshotFile = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let groups = match parsed {
+        SnapshotFile::Groups(g) => g,
+        SnapshotFile::Wrapped { groups } => groups,
+        SnapshotFile::Single(g) => vec![g],
+    };
+    groups
+        .into_iter()
+        .filter_map(|g| peek_group_identity(g, fallback_tool))
+        .collect()
+}
+
+fn upsert_connected(out: &mut Vec<(String, String)>, tool: String, name: String) {
+    if let Some((_, existing_name)) = out.iter_mut().find(|(t, _)| *t == tool) {
+        // Prefer a non-default name when we learn a better one later.
+        let default = default_name_for_tool(&tool);
+        if *existing_name == default && name != default {
+            *existing_name = name;
+        } else if *existing_name == default || name != default {
+            // Snapshot wins over agents (same rule as load_groups): caller
+            // should invoke agents first, then snapshot so this branch replaces.
+            *existing_name = name;
+        }
+    } else {
+        out.push((tool, name));
+    }
+}
+
+/// Tools that have connected via intake files.
+///
+/// **Connected rule (file existence / presence, not freshness):**
+/// - Every \`~/.away-shield/agents/*.json\` file counts as connected for its
+///   tool id (filename stem, normalized), even when the JSON is empty,
+///   malformed, has no tasks, or is older than 2 hours.
+/// - Every tool id that appears in \`~/.away-shield/ai-status.json\` also
+///   counts, including stale groups (stale only hides them from the lock card).
+/// - Unknown / custom tool ids are kept; agents may choose any id and set \`name\`.
+///
+/// **Active** (\`active: true\`) is separate: the tool currently has a non-stale
+/// group with at least one valid task in \`load_groups()\`.
+pub fn list_connected_tools() -> Vec<ConnectedTool> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+
+    if let Some(agents) = agents_dir() {
+        if let Ok(entries) = fs::read_dir(&agents) {
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("json"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            paths.sort();
+            for path in paths {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string());
+                let Some(stem) = stem else { continue };
+                let tool = normalize_tool(&stem);
+                if tool.is_empty() {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&path) {
+                    if let Some((t, n)) = identities_from_bytes(&bytes, Some(&stem)).into_iter().next() {
+                        // Body tool/name wins when parseable (same as lock-card merge).
+                        upsert_connected(&mut pairs, t, n);
+                        continue;
+                    }
+                }
+                // File exists but empty/malformed → still connected by filename.
+                let name = default_name_for_tool(&tool);
+                upsert_connected(&mut pairs, tool, name);
+            }
+        }
+    }
+
+    if let Some(snap) = snapshot_path() {
+        if let Ok(bytes) = fs::read(&snap) {
+            for (tool, name) in identities_from_bytes(&bytes, None) {
+                // Snapshot overrides agents for the same tool (name + presence).
+                if let Some((_, existing_name)) = pairs.iter_mut().find(|(t, _)| *t == tool) {
+                    *existing_name = name;
+                } else {
+                    pairs.push((tool, name));
+                }
+            }
+        }
+    }
+
+    let active_tools: Vec<String> = load_groups().into_iter().map(|g| g.tool).collect();
+    pairs
+        .into_iter()
+        .map(|(tool, name)| ConnectedTool {
+            active: active_tools.iter().any(|t| t == &tool),
+            tool,
+            name,
+        })
+        .collect()
+}
+
 /// Frontend / lock path: return the current merged groups.
 #[tauri::command]
 pub fn get_ai_status() -> Vec<AiGroup> {
     load_groups()
+}
+
+/// Settings / AI page: tools that have written intake files (connected).
+#[tauri::command]
+pub fn get_connected_ai_tools() -> Vec<ConnectedTool> {
+    list_connected_tools()
 }
 
 #[cfg(test)]
@@ -453,5 +606,34 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].tool, "orca");
         assert_eq!(groups[0].name, "Orca");
+    }
+
+    #[test]
+    fn peek_keeps_stale_empty_and_custom_ids() {
+        let old = now_unix().saturating_sub(STALE_SECS + 10);
+        let raw = format!(
+            r#"[{{"tool":"my-agent","name":"My Agent","updated_at":{old},"tasks":[]}},{{"id":"claude-code","tasks":[{{"title":"x","state":"running"}}]}}]"#
+        );
+        let ids = identities_from_bytes(raw.as_bytes(), None);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0].0, "my-agent");
+        assert_eq!(ids[0].1, "My Agent");
+        assert_eq!(ids[1].0, "claude");
+        assert_eq!(ids[1].1, "Claude Code");
+        // Empty-tasks + stale are dropped from load_groups, but still "connected".
+        let loaded = parse_snapshot_bytes(raw.as_bytes());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].tool, "claude");
+    }
+
+    #[test]
+    fn generic_tool_id_passes_through() {
+        let raw = r#"{"tool":"windsurf","name":"Windsurf","tasks":[{"title":"t","state":"running","label":"go"}]}"#;
+        let groups = parse_snapshot_bytes(raw.as_bytes());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].tool, "windsurf");
+        assert_eq!(groups[0].name, "Windsurf");
+        let ids = identities_from_bytes(raw.as_bytes(), None);
+        assert_eq!(ids, vec![("windsurf".into(), "Windsurf".into())]);
     }
 }

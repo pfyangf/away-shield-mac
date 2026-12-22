@@ -68,13 +68,29 @@ let updateInfo: UpdateInfo | null = null;
 let updateError = "";
 let copiedTool = "";
 
+type PowerSource = "ac" | "battery" | "unknown";
+let powerSource: PowerSource = "unknown";
+let powerSeq = 0;
+
+interface ConnectedTool {
+  tool: string;
+  name: string;
+  active: boolean;
+}
+/** null = not loaded yet (or never loaded successfully). */
+let connectedTools: ConnectedTool[] | null = null;
+let connectedSeq = 0;
+
 // ---------------------------------------------------------------- helpers
 
 const sw = (on: boolean, key: string, dis = false) =>
   `<button type="button" role="switch" aria-checked="${on}" class="sw ${on ? "on" : ""} ${dis ? "dis" : ""}" data-toggle="${key}" ${dis ? "disabled" : ""}></button>`;
 
-const row = (label: string, sub: string, right: string) =>
-  `<div class="row"><div class="lbl">${label}${sub ? `<small>${sub}</small>` : ""}</div>${right}</div>`;
+const lead = (id: string, color = "gray") => `<span class="lead-ic ${color}">${ic(id)}</span>`;
+
+/** Row: `icon` is the optional leading icon, `dim` fades the row (still operable). */
+const row = (label: string, sub: string, right: string, icon = "", dim = false, cls = "") =>
+  `<div class="row${dim ? " disabled" : ""}${cls ? ` ${cls}` : ""}">${icon}<div class="lbl">${label}${sub ? `<small>${sub}</small>` : ""}</div>${right}</div>`;
 
 const MOD_SYMBOL: Record<string, string> = {
   shift: "⇧",
@@ -116,7 +132,7 @@ function settingsWin(p: Page, body: string, title: string): string {
         `<button type="button" class="nav ${k === p ? "sel" : ""}" data-page="${k}"><span class="ic ${c}">${ic(i)}</span><span>${n}</span></button>`,
     ).join("") +
     `<div class="foot">版本 ${esc(version)}</div></div>` +
-    `<div class="content"><div class="toolbar" data-tauri-drag-region="deep">${title}</div><div class="pane">${body}</div></div></div>`
+    `<div class="content"><div class="toolbar" data-tauri-drag-region="deep">${title}</div><div class="pane${p === "ai" ? " ai" : ""}">${body}</div></div></div>`
   );
 }
 
@@ -155,20 +171,16 @@ function updateGroup(): string {
   const statusCls = updateState === "error" ? "upd-status err" : "upd-status";
   const notes =
     (updateState === "available" || updateState === "installing") && updateInfo?.notes
-      ? `<div class="note upd-notes">${esc(updateInfo.notes)}</div>`
+      ? `<div class="note upd-notes upd-in-row">${esc(updateInfo.notes)}</div>`
       : "";
   const bar = updateState === "installing" ? '<div class="upd-bar-row"><div class="upd-bar indet"><i style="width:100%"></i></div></div>' : "";
+  const sub = `版本 ${esc(version)}` + (status ? ` · <span class="${statusCls}" role="status">${status}</span>` : "");
   return (
     '<div class="group-title mt">软件更新</div><div class="group">' +
-    row("当前版本", "Away Shield", `<span class="val">${esc(version)}</span>`) +
-    row(
-      "检查更新",
-      status ? `<span class="${statusCls}" role="status">${status}</span>` : "查看是否有新版本",
-      `<span class="upd-actions">${actions}${checkBtn}</span>`,
-    ) +
+    row("Away Shield", sub, `<span class="upd-actions">${actions}${checkBtn}</span>`, lead("i-refresh")) +
+    notes +
     bar +
-    "</div>" +
-    notes
+    "</div>"
   );
 }
 
@@ -215,8 +227,19 @@ async function runUpdate(action: string) {
 
 // ---------------------------------------------------------------- AI quick access (AI 编程工具)
 
+const TOOL_GLYPH: Record<string, string> = { claude: "✳", codex: "</>", cursor: "◆", orca: "O", qoder: "Q" };
+const TOOL_ORDER = ["claude", "codex", "cursor", "orca", "qoder"];
+
+/** Icon tile for a tool: known glyphs, otherwise the first character of the display name. */
+function toolIcon(tool: string, name: string, generic = false): string {
+  if (generic) return `<span class="tool-ic generic">${ic("i-plus")}</span>`;
+  const glyph = TOOL_GLYPH[tool] ?? (Array.from(name.trim() || tool)[0] ?? "?").toUpperCase();
+  return `<span class="tool-ic ${esc(tool)}">${esc(glyph)}</span>`;
+}
+
 function quickAccessGroup(): string {
   const rows = AI_QUICK_TOOLS.map((t) => {
+    const generic = t.id === "generic";
     const prompt = getAiQuickPrompt(t.id);
     const ready = typeof prompt === "string" && prompt.length > 0;
     const copied = copiedTool === t.id;
@@ -224,16 +247,94 @@ function quickAccessGroup(): string {
       ? `<button type="button" class="btn" data-copy-prompt="${esc(t.id)}">${copied ? "已复制" : "复制接入说明"}</button>`
       : `<span class="tag">待提供</span><button type="button" class="btn" data-copy-prompt="${esc(t.id)}" disabled aria-disabled="true" title="接入说明尚未提供">复制接入说明</button>`;
     return row(
-      `<span style="display:inline-flex;align-items:center;gap:9px"><span class="tool-ic">${esc(t.icon)}</span>${esc(t.name)}</span>`,
-      "",
-      `<span class="qa-right">${right}</span>`,
+      `<span class="tool-name">${esc(t.name)}</span>`,
+      generic ? "没有单独列出的工具" : "",
+      ready ? right : `<span class="qa-right">${right}</span>`,
+      toolIcon(t.id, t.name, generic),
+      false,
+      generic ? "generic" : "",
     );
   }).join("");
+  return '<div class="group-title mt">快速接入</div><div class="group">' + rows + "</div>";
+}
+
+function sortConnected(list: ConnectedTool[]): ConnectedTool[] {
+  const rank = (t: ConnectedTool) => {
+    const i = TOOL_ORDER.indexOf(t.tool);
+    return i === -1 ? TOOL_ORDER.length : i;
+  };
+  return [...list].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, "zh-Hans-CN"));
+}
+
+function normalizeConnected(v: unknown): ConnectedTool[] | null {
+  if (!Array.isArray(v)) return null;
+  const out: ConnectedTool[] = [];
+  for (const item of v) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    const tool = typeof o.tool === "string" ? o.tool : "";
+    const name = typeof o.name === "string" && o.name.trim() ? o.name : tool;
+    if (!tool && !name) continue;
+    if (out.some((t) => t.tool === tool && tool)) continue;
+    out.push({ tool, name, active: o.active === true });
+  }
+  return sortConnected(out);
+}
+
+/** Read the connected-tool list (backend `get_connected_ai_tools`). On failure keep the last list. */
+async function loadConnectedTools(): Promise<void> {
+  const seq = ++connectedSeq;
+  if (!inTauri()) {
+    if (connectedTools === null) connectedTools = [];
+    return;
+  }
+  try {
+    const v = await callStrict<unknown>("get_connected_ai_tools");
+    if (seq !== connectedSeq) return;
+    const list = normalizeConnected(v);
+    if (list) connectedTools = list;
+    else if (connectedTools === null) connectedTools = [];
+  } catch {
+    if (seq !== connectedSeq) return;
+    if (connectedTools === null) connectedTools = [];
+  }
+}
+
+function connectedGroup(): string {
+  const list = connectedTools ?? [];
+  if (!list.length) {
+    return (
+      '<div class="group-title mt">已接入的工具</div><div class="group"><div class="empty">' +
+      `<span class="e-ic">${ic("i-tray")}</span><div class="e-t">还没有已接入的工具</div>` +
+      '<div class="e-s">在下方复制接入说明，交给工具即可接入</div></div></div>'
+    );
+  }
   return (
-    '<div class="group-title mt">快速接入</div><div class="group">' +
-    rows +
-    '</div><div class="note">复制对应工具的接入说明，粘贴给该工具，由它自行接入并在运行时上报任务状态。</div>'
+    `<div class="group-title mt">已接入的工具<span class="count">${list.length}</span></div><div class="group">` +
+    list
+      .map((t) => row(`<span class="tool-name">${esc(t.name)}</span>`, "", "", toolIcon(t.tool, t.name)))
+      .join("") +
+    "</div>"
   );
+}
+
+function normalizePower(v: unknown): PowerSource {
+  return v === "ac" || v === "battery" || v === "unknown" ? v : "unknown";
+}
+
+/** Read the current power source (backend `get_power_source`). Failure → unknown. */
+async function loadPowerSource(): Promise<void> {
+  const seq = ++powerSeq;
+  let v: unknown = "unknown";
+  if (inTauri()) {
+    try {
+      v = await callStrict<unknown>("get_power_source");
+    } catch {
+      v = "unknown";
+    }
+  }
+  if (seq !== powerSeq) return;
+  powerSource = normalizePower(v);
 }
 
 async function copyQuickPrompt(id: string) {
@@ -259,20 +360,17 @@ async function copyQuickPrompt(id: string) {
 function pageGeneral(): string {
   const recorder = recording
     ? '<button type="button" class="recorder rec" data-record>按下快捷键…</button>'
-    : `<button type="button" class="recorder kbd ${recordError ? "err" : ""}" data-record>${esc(hotkeyLabel(settings.hotkey))}</button>`;
-  const sub = recording ? "按下新的组合键，按 Esc 取消" : "在任意应用中按下即可锁定屏幕";
+    : `<button type="button" class="recorder kbd ${recordError ? "err" : ""}" data-record title="点击后按下新的组合即可更改">${esc(hotkeyLabel(settings.hotkey))}</button>`;
+  const sub = recording ? "按下新的组合键，按 Esc 取消" : "在任意应用中按下即可锁定";
   return settingsWin(
     "general",
     '<div class="group-title">锁定</div><div class="group">' +
-      row("锁定快捷键", sub, recorder) +
-      row("菜单栏图标", "在菜单栏显示 Away Shield 图标", sw(prefs.show_menubar_icon, "show_menubar_icon")) +
+      row("锁定快捷键", sub, recorder, lead("i-keyboard")) +
+      row("菜单栏图标", "", sw(prefs.show_menubar_icon, "show_menubar_icon"), lead("i-menubar")) +
       '</div><div class="group-title mt">启动</div><div class="group">' +
-      row("登录时启动", "", sw(prefs.launch_at_login, "launch_at_login")) +
+      row("登录时启动", "", sw(prefs.launch_at_login, "launch_at_login"), lead("i-power")) +
       "</div>" +
       (recordError ? `<div class="inline-msg">${esc(recordError)}</div>` : "") +
-      (recording
-        ? ""
-        : '<div class="note">默认快捷键 ⇧⌘L。点击快捷键框后按下新的组合即可更改；需包含至少一个修饰键（⌘、⌥、⌃、⇧）。</div>') +
       updateGroup(),
     "通用",
   );
@@ -291,24 +389,36 @@ function pageAppearance(): string {
     '<div class="group-title">锁屏外观</div><div class="app-grid">' +
       thumbs +
       "</div>" +
-      `<div class="group" style="margin-top:12px"><div class="row"><div class="lbl">${sliderLabel}</div><div class="slider-row" style="width:300px"><div class="slider"><i style="width:${level}%"></i><b style="left:${level}%"></b><input type="range" min="0" max="100" step="1" value="${level}" data-level aria-label="${sliderLabel}"></div><span class="slider-val">${level}%</span></div></div></div>` +
+      `<div class="group" style="margin-top:12px"><div class="row"><div class="lbl">${sliderLabel}</div><div class="slider-row"><div class="slider"><i style="width:${level}%"></i><b style="left:${level}%"></b><input type="range" min="0" max="100" step="1" value="${level}" data-level aria-label="${sliderLabel}"></div><span class="slider-val">${level}%</span></div></div></div>` +
       '<div class="group-title mt">锁屏内容</div><div class="group">' +
-      row("简洁锁屏", "隐去大时钟与多余元素，只在右下角保留解锁框", sw(prefs.minimal, "minimal")) +
-      row("锁屏显示 AI 任务状态", "在锁屏上以卡片显示 AI 任务进度", sw(prefs.ai_status, "ai_status")) +
-      row("隐藏任务标题", "只显示状态，不显示任务标题", sw(prefs.hide_task_titles, "hide_task_titles", !prefs.ai_status)) +
+      row("简洁锁屏", "只在右下角保留解锁框", sw(prefs.minimal, "minimal"), lead("i-minimal")) +
+      row("显示 AI 任务状态", "", sw(prefs.ai_status, "ai_status"), lead("i-spark", "purple")) +
+      row("隐藏任务标题", "只显示状态", sw(prefs.hide_task_titles, "hide_task_titles", !prefs.ai_status), lead("i-eyeoff")) +
       "</div>",
     "外观",
   );
 }
 
 function pagePower(): string {
+  // "unknown" is shown like battery (backend treats unknown as battery).
+  const onAc = powerSource === "ac";
+  const current = onAc ? "ac" : "battery";
+  const card = (k: string, icon: string, t: string, sub: string) =>
+    `<div class="src-card ${current === k ? "active" : ""}" data-source="${k}">${lead(icon)}<div><div class="t">${t}</div><div class="s">${sub}</div></div>${current === k ? '<span class="cur">当前</span>' : ""}</div>`;
+  const strip =
+    '<div class="src-strip">' +
+    card("ac", "i-plug", "接上电源", "锁定期间防止睡眠") +
+    card("battery", "i-battery", "使用电池", "允许睡眠，避免耗电") +
+    "</div>";
+  const dim = !onAc;
   return settingsWin(
     "power",
-    '<div class="group-title">锁定期间</div><div class="group">' +
-      row("保持唤醒", "锁定期间阻止 Mac 空闲休眠，后台任务继续运行；解锁后立即释放", sw(settings.keep_awake, "keep_awake")) +
-      row("保持屏幕常亮", "锁定期间屏幕不熄灭，方便随时查看进度", sw(settings.display_on, "display_on")) +
+    strip +
+      '<div class="group-title">锁定期间</div><div class="group">' +
+      row("保持唤醒", dim ? "使用电池时不生效" : "接上电源时，阻止 Mac 空闲休眠", sw(settings.keep_awake, "keep_awake"), lead("i-bolt", "orange"), dim) +
+      row("保持屏幕常亮", dim ? "使用电池时不生效" : "方便随时查看进度", sw(settings.display_on, "display_on"), lead("i-display"), dim) +
       "</div>" +
-      '<div class="note">合盖与手动睡眠仍由 macOS 管理。关闭「保持屏幕常亮」时，显示器可按系统设置自然熄灭。</div>',
+      '<div class="note">合盖与手动睡眠仍由 macOS 管理。</div>',
     "电源",
   );
 }
@@ -320,35 +430,25 @@ function pagePassword(): string {
     '<div class="group-title">应用密码</div><div class="group">' +
       row(
         "应用密码",
-        "独立于 macOS 登录密码，至少 4 位",
+        "独立于 macOS 登录密码",
         `<span class="val" style="margin-right:10px">${hasPin ? "已设置" : "未设置"}</span><button type="button" class="btn" data-change-pin>${hasPin ? "更改…" : "设置…"}</button>`,
+        lead("i-lock", "green"),
       ) +
-      row("Touch ID 解锁", "在带 Touch ID 的 Mac 上轻触指纹解锁", sw(settings.touch_id_enabled, "touch_id_enabled", touchUnavailable)) +
+      row("Touch ID 解锁", "轻触指纹即可解锁", sw(settings.touch_id_enabled, "touch_id_enabled", touchUnavailable), lead("i-fp")) +
       "</div>" +
-      '<div class="note">密码只以加密哈希保存在本机。Touch ID 不可用时，始终可以用应用密码解锁。</div>' +
+      '<div class="note">密码只以加密哈希保存在本机。</div>' +
       (note ? `<div class="inline-ok">${esc(note)}</div>` : ""),
     "密码管理",
   );
 }
 
 function pageAi(): string {
-  const tools = prefs.ai_tools
-    .map((t) =>
-      row(
-        `<span style="display:inline-flex;align-items:center;gap:9px"><span class="tool-ic">${esc(t.icon)}</span>${esc(t.name)}</span>`,
-        "",
-        sw(t.enabled, `tool:${t.id}`, !prefs.ai_status),
-      ),
-    )
-    .join("");
   return settingsWin(
     "ai",
     '<div class="group">' +
-      row("在锁屏显示 AI 编程进度", "锁定后以卡片显示正在运行的 AI 任务", sw(prefs.ai_status, "ai_status")) +
-      '</div><div class="group-title mt">已安装的工具</div><div class="group">' +
-      tools +
+      row("在锁屏显示 AI 编程进度", "锁定后以卡片显示 AI 任务", sw(prefs.ai_status, "ai_status"), lead("i-spark", "purple")) +
       "</div>" +
-      '<div class="note">只列出本机已安装的工具。开启时会先备份各工具原有配置，关闭后还原。</div>' +
+      connectedGroup() +
       quickAccessGroup(),
     "AI 编程工具",
   );
@@ -644,7 +744,11 @@ async function windowAction(kind: string) {
 function bind() {
   app.querySelectorAll<HTMLElement>("[data-page]").forEach((b) =>
     b.addEventListener("click", () => {
-      page = b.dataset.page as Page;
+      const next = b.dataset.page as Page;
+      const changed = next !== page;
+      page = next;
+      if (changed && page === "ai") void loadConnectedTools().then(() => { if (page === "ai") render(); });
+      if (changed && page === "power") void loadPowerSource().then(() => { if (page === "power") render(); });
       recording = false;
       recordError = "";
       note = "";
@@ -758,6 +862,17 @@ function applyPreview(name: string) {
   } else if (upd === "unavailable") {
     updateState = "unavailable";
   }
+  // Screenshot-only states for the redesign (preview only; never calls a backend).
+  const src = q.get("source");
+  powerSource = src === "ac" || src === "battery" ? src : "unknown";
+  connectedTools =
+    name === "settings-ai" && q.get("ai") !== "empty"
+      ? [
+          { tool: "claude", name: "Claude Code", active: true },
+          { tool: "codex", name: "Codex", active: true },
+          { tool: "orca", name: "Orca", active: false },
+        ]
+      : [];
   return false;
 }
 
@@ -774,7 +889,24 @@ async function main() {
   await refresh();
   const p = q.get("page");
   if (p && NAV.some(([k]) => k === p)) page = p as Page;
+  await loadPowerSource();
+  if (page === "ai") await loadConnectedTools();
   render();
+
+  void listen<unknown>("power-source-changed", (v) => {
+    powerSeq++; // a newer event wins over an in-flight query
+    powerSource = normalizePower(v);
+    if (!recording) render();
+  });
+
+  // Connected tools can change while the settings window stays open and focused.
+  // Refresh the list only while the AI page is showing; other pages are untouched.
+  void listen<unknown>("ai-status-changed", () => {
+    if (page !== "ai") return;
+    void loadConnectedTools().then(() => {
+      if (page === "ai") render();
+    });
+  });
 
   void listen<BackendSettings>("settings-changed", (s) => {
     if (s) {
@@ -793,7 +925,11 @@ async function main() {
     prefs = loadPrefs(settings);
     render();
   });
-  window.addEventListener("focus", () => void refresh().then(() => { if (!recording) render(); }));
+  window.addEventListener("focus", () =>
+    void Promise.all([refresh(), loadPowerSource(), page === "ai" ? loadConnectedTools() : Promise.resolve()]).then(() => {
+      if (!recording) render();
+    }),
+  );
 }
 
 void main();

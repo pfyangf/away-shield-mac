@@ -29,6 +29,7 @@ On macOS, `~` is the logged-in user’s home (e.g. `/Users/pengfei/.away-shield`
 - Name: `ai-status-changed`
 - Payload: `AiGroup[]` (see below), matching `src/lock.ts`
 - Also available as invoke command: `get_ai_status` → same array
+- Connected list for settings: `get_connected_ai_tools` → `ConnectedTool[]` (see below)
 - Poll interval: ~1.5s while the app runs; also force-emitted when the shield locks
 
 ## JSON schema
@@ -43,10 +44,11 @@ interface AiTask {
 }
 
 interface AiGroup {
-  tool: string;    // id used for icon/CSS, e.g. "claude" | "codex" | "cursor" | "orca" | "qoder"
-  name: string;    // display name, e.g. "Claude Code"
+  tool: string;    // id used for icon/CSS. Known: "claude" | "codex" | "cursor" | "orca" | "qoder".
+                   // Custom ids are allowed — pick any stable slug and set name yourself.
+  name: string;    // display name, e.g. "Claude Code" or your own label
   tasks: AiTask[]; // at least one task after normalization
-  updated_at?: number | string; // optional unix seconds; groups older than 2h are dropped
+  updated_at?: number | string; // optional unix seconds; groups older than 2h are dropped from the lock card
 }
 ```
 
@@ -54,9 +56,9 @@ interface AiGroup {
 
 | Field | Aliases |
 |-------|---------|
-| `tool` | also `id`; `claude-code` / `claude_code` → `claude`; `openai-codex` → `codex`; `cursor-agent` → `cursor` |
+| `tool` | also `id`; `claude-code` / `claude_code` → `claude`; `openai-codex` → `codex`; `cursor-agent` → `cursor`. Any other id is kept as-is (generic integration). |
 | `state` | `status`; `waiting`/`wait`/`pending`/`queued`; `running`/`active`/`in_progress`/`working`; `done`/`completed`/`finished`/`success` |
-| `name` | optional; defaults: Claude Code, Codex, Cursor, Orca, Qoder, or title-cased `tool` |
+| `name` | optional; defaults: Claude Code, Codex, Cursor, Orca, Qoder, or title-cased `tool`. Custom tools should set `name` explicitly. |
 | `label` | optional; defaults 等待中 / 进行中 / 已完成 |
 
 Groups with zero valid tasks are dropped. Snapshot entries override `agents/<tool>.json` for the same `tool`.
@@ -147,8 +149,45 @@ JSON
 
 Then lock the Mac with Away Shield (AI status toggle on). The lock card should show the group within ~2 seconds. Clear with `rm ~/.away-shield/ai-status.json`.
 
+## Connected tools (settings list)
+
+Invoke command: **`get_connected_ai_tools`**
+
+Returns tools that have **connected** via intake files (not a fixed frontend list):
+
+```ts
+interface ConnectedTool {
+  tool: string;   // normalized id
+  name: string;   // prefer name from the file; else known default / title-case
+  active: boolean; // true when the tool currently has a non-stale lock-card group
+}
+```
+
+Example:
+
+```json
+[
+  { "tool": "claude", "name": "Claude Code", "active": true },
+  { "tool": "orca", "name": "Orca", "active": false },
+  { "tool": "my-agent", "name": "My Agent", "active": false }
+]
+```
+
+### Connected vs active vs stale
+
+| Concept | Rule |
+|---------|------|
+| **Connected** | An `agents/<stem>.json` file **exists**, and/or the tool appears in `ai-status.json`. Empty, malformed, task-less, or **>2h old** files still count as connected. |
+| **Active** (`active: true`) | The tool is present in the current `get_ai_status` / `ai-status-changed` payload (non-stale, ≥1 valid task). |
+| **Stale** | `updated_at` older than **2 hours** → dropped from the lock card only. Does **not** remove the tool from the connected list. |
+
+Snapshot entries override `agents/` for the same `tool` (name), matching the lock-card merge. Unknown / custom tool ids are never dropped — agents may choose any stable `tool` id and set `name` themselves.
+
+Also available: `get_ai_status` → current `AiGroup[]` for the lock card.
+
 ## Frontend notes
 
 - Lock overlay already calls `listen("ai-status-changed", ...)` — no frontend change required for intake.
 - Settings toggle `ai_status` still controls whether the card is shown; secondary monitors hide AI cards by design.
 - Optional: call invoke `get_ai_status` when the overlay mounts if you want an immediate pull without waiting for the event.
+- Settings 「已安装的工具」 should call `get_connected_ai_tools` instead of a hard-coded Claude/Codex/Cursor list so Orca and custom agents appear when they have written intake files.

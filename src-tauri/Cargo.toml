@@ -1,6 +1,6 @@
 [package]
 name = "away-shield-mac"
-version = "0.1.0"
+version = "0.1.1"
 description = "macOS leave-desk lock overlay with app PIN"
 authors = ["Pengfei Yang"]
 edition = "2021"

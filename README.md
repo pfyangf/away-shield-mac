@@ -1,7 +1,7 @@
 # Away Shield Mac
 
 <p>
-  <img alt="版本 0.1.0" src="https://img.shields.io/badge/version-0.1.0-blue">
+  <img alt="版本 0.1.1" src="https://img.shields.io/badge/version-0.1.1-blue">
   <img alt="平台 macOS 11+" src="https://img.shields.io/badge/macOS-11%2B-lightgrey">
   <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-24C8DB">
   <img alt="Universal 通用二进制" src="https://img.shields.io/badge/Apple%20silicon%20%2B%20Intel-universal-black">

@@ -26,7 +26,7 @@ use unlock::FilePinStore;
 use unlock::MemoryPinStore;
 
 use input_guard::InputGuard;
-use power::{build_platform_backend, PlatformPowerBackend, PowerGuard};
+use power::{build_platform_backend, effective_assertions, detect_power_source, PlatformPowerBackend, PowerGuard};
 
 #[cfg(target_os = "macos")]
 type AppUnlock = AppCore<FilePinStore>;
@@ -47,6 +47,8 @@ pub struct AppState {
     /// Generation of the monitor poller. Incremented on every lock/unlock so a
     /// stale poller thread exits instead of touching overlays.
     pub monitor_watch: AtomicU64,
+    /// Generation of the AC/battery poller while locked.
+    pub power_watch: AtomicU64,
 }
 
 /// How often the monitor layout is checked while locked.
@@ -114,6 +116,81 @@ fn stop_monitor_watch(state: &AppState) {
     state.monitor_watch.fetch_add(1, Ordering::SeqCst);
 }
 
+/// How often AC vs battery is re-checked while locked.
+const POWER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Apply keep_awake / display_on gated by the current power source.
+/// On battery (or unknown source), assertions are released so the Mac can sleep.
+fn apply_power_for_lock(state: &AppState) -> Result<(), String> {
+    let (keep_awake, display_on) = {
+        let s = state
+            .settings
+            .lock()
+            .map_err(|_| "settings poisoned".to_string())?;
+        (s.keep_awake, s.display_on)
+    };
+    let source = detect_power_source();
+    let (eff_keep, eff_display) = effective_assertions(keep_awake, display_on, source);
+    let mut power = state
+        .power
+        .lock()
+        .map_err(|_| "power poisoned".to_string())?;
+    power
+        .set(eff_keep, eff_display)
+        .map_err(|err| format!("power assertion failed: {err}"))
+}
+
+/// Poll power source while locked. On AC↔battery changes, re-apply or release
+/// sleep assertions. Stops on unlock (generation bump) or when the app drops.
+fn start_power_watch(app: &AppHandle, state: &AppState) {
+    let generation = state.power_watch.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut last_source = detect_power_source();
+    // Initial apply already happened in arm_lock; still record the source.
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("power-source-watch".into())
+        .spawn(move || loop {
+            std::thread::sleep(POWER_POLL_INTERVAL);
+            let Some(state) = app.try_state::<AppState>() else {
+                return;
+            };
+            if state.power_watch.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            // Serialize with lock/unlock so an unlock cannot clear the
+            // assertions and then have this thread put them back.
+            let Ok(_transition) = transition_guard(&state) else {
+                return;
+            };
+            if state.power_watch.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let locked = state.core.lock().map(|g| g.is_locked()).unwrap_or(false);
+            if !locked {
+                return;
+            }
+            let source = detect_power_source();
+            if source == last_source {
+                continue;
+            }
+            last_source = source;
+            if let Err(err) = apply_power_for_lock(&state) {
+                eprintln!("away-shield-mac: power re-apply failed: {err}");
+                let _ = app.emit("power-assertion-failed", err);
+            } else {
+                let _ = app.emit(
+                    "power-source-changed",
+                    power::power_source_label(source),
+                );
+            }
+        })
+        .ok();
+}
+
+fn stop_power_watch(state: &AppState) {
+    state.power_watch.fetch_add(1, Ordering::SeqCst);
+}
+
 fn map_err(err: impl ToString) -> String {
     err.to_string()
 }
@@ -174,27 +251,13 @@ async fn arm_lock(app: AppHandle, state: &AppState) -> Result<LockOutcome, Strin
         }
     }
 
-    let (keep_awake, display_on) = {
-        let s = state
-            .settings
+    if let Err(err) = apply_power_for_lock(state) {
+        state
+            .core
             .lock()
-            .map_err(|_| "settings poisoned".to_string())?;
-        (s.keep_awake, s.display_on)
-    };
-
-    {
-        let mut power = state
-            .power
-            .lock()
-            .map_err(|_| "power poisoned".to_string())?;
-        if let Err(err) = power.set(keep_awake, display_on) {
-            state
-                .core
-                .lock()
-                .map_err(|_| "core poisoned".to_string())?
-                .force_unlocked();
-            return Err(format!("power assertion failed: {err}"));
-        }
+            .map_err(|_| "core poisoned".to_string())?
+            .force_unlocked();
+        return Err(err);
     }
 
     match shield::show_overlays(&app) {
@@ -242,6 +305,7 @@ async fn arm_lock(app: AppHandle, state: &AppState) -> Result<LockOutcome, Strin
     }
 
     start_monitor_watch(&app, state);
+    start_power_watch(&app, state);
 
     let _ = app.emit("shield-locked", true);
     // Push current AI agent cards so the lock overlay does not wait for the next poll.
@@ -255,6 +319,7 @@ async fn arm_lock(app: AppHandle, state: &AppState) -> Result<LockOutcome, Strin
 
 fn clear_lock(app: &AppHandle, state: &AppState) -> Result<(), String> {
     stop_monitor_watch(state);
+    stop_power_watch(state);
     {
         let input = state
             .input
@@ -425,6 +490,23 @@ fn apply_settings_update(
             return Err(err);
         }
     }
+    // If locked, re-evaluate sleep assertions (settings and/or power source).
+    // Same transition lock as unlock, so a settings change cannot restore
+    // assertions after the shield has already been unlocked.
+    if let Ok(_transition) = transition_guard(state) {
+        let locked = state
+            .core
+            .lock()
+            .map(|g| g.is_locked())
+            .unwrap_or(false);
+        if locked {
+            if let Err(err) = apply_power_for_lock(state) {
+                eprintln!("away-shield-mac: power re-apply after settings failed: {err}");
+                let _ = app.emit("power-assertion-failed", err);
+            }
+        }
+    }
+
     let _ = app.emit("settings-changed", next.clone());
     Ok(next)
 }
@@ -576,6 +658,7 @@ pub fn run() {
         tray: Mutex::new(None),
         config_dir: Mutex::new(None),
         monitor_watch: AtomicU64::new(0),
+        power_watch: AtomicU64::new(0),
     };
 
     tauri::Builder::default()
@@ -709,6 +792,8 @@ pub fn run() {
             updater::check_for_update,
             updater::download_and_install_update,
             ai_status::get_ai_status,
+            ai_status::get_connected_ai_tools,
+            power::get_power_source,
         ])
         .build(tauri::generate_context!())
         .expect("error while building away-shield-mac")
@@ -738,6 +823,7 @@ pub fn run() {
                             let _ = power.clear();
                         }
                         stop_monitor_watch(&state);
+                        stop_power_watch(&state);
                     }
                 }
                 _ => {}
